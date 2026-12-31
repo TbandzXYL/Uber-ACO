@@ -1,137 +1,290 @@
-// createDraftOrderV1 -> updateDraftOrder -> submitOrder, env-driven
-import express from 'express';
 
-const cfg = {
-  base: process.env.UBER_API_BASE || 'https://www.ubereats.com',
-  cookie: process.env.UBER_COOKIE || '',
-  csrf: process.env.UBER_CSRF || '',
-  clientName: process.env.UBER_CLIENT_NAME || 'eats',
-  clientVersion: process.env.UBER_CLIENT_VERSION || '',
-  ua: process.env.UBER_UA || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-  deviceId: process.env.UBER_DEVICE_ID || 'superbot-checkout-1',
-  cashProfile: process.env.UBER_CASH_PROFILE_ID || '',
-  backupProfile: process.env.UBER_BACKUP_PROFILE_ID || '',
-  topupProfile: process.env.UBER_TOPUP_PROFILE_ID || process.env.UBER_BACKUP_PROFILE_ID || '',
-  topupOp: process.env.UBER_TOPUP_OP || '',
-  totalPath: process.env.UBER_TOTAL_PATH || '',
-  apiKey: process.env.API_KEY || '',
-  topupAmount: Number(process.env.TOPUP_AMOUNT || 40),
-  lowTrigger: Number(process.env.LOW_BALANCE_TRIGGER || 25),
-  startBalance: Number(process.env.UBER_CASH_START || 0),
-  port: Number(process.env.PORT || 3000),
+import './server.js';
+
+// Configuration
+const TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const ALLOWED = new Set(
+  (process.env.TELEGRAM_CHAT_ID || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+);
+
+const PORT = process.env.PORT || 3000;
+const BASE = `http://127.0.0.1:${PORT}`;
+const KEY = process.env.API_KEY || '';
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Telegram API with proper error detection
+const tg = async (method, body = {}) => {
+  if (!TOKEN) throw new Error('TELEGRAM_BOT_TOKEN is missing');
+
+  const response = await fetch(
+    `https://api.telegram.org/bot${TOKEN}/${method}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(40000)
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok || !data.ok) {
+    const error = new Error(
+      `Telegram ${method} failed: ${data.description || response.status}`
+    );
+    error.code = data.error_code || response.status;
+    throw error;
+  }
+
+  return data;
 };
 
-const csrf = cfg.csrf || (cfg.cookie.match(/csrftoken=([^;]+)/) || [])[1] || '';
-const unwrap = (j) => (j && typeof j === 'object' && j.data !== undefined ? j.data : j);
-const getPath = (o, p) => p.split('.').reduce((a, k) => (a == null ? undefined : a[k]), o);
-
-function findTotal(ui) {
-  if (cfg.totalPath) { const v = getPath(ui, cfg.totalPath); return typeof v === 'number' ? v : Number(v) || null; }
-  const c = [];
-  JSON.stringify(ui, (k, v) => {
-    if (v && typeof v === 'object' && /total/i.test(k) && typeof v.amount === 'number') c.push(v.amount / 100);
-    if (typeof v === 'number' && /total(Pric|Amt|Amount)?$/i.test(k) && v > 100) c.push(v / 100);
-    return v;
+const send = (chat, text, extra = {}) =>
+  tg('sendMessage', {
+    chat_id: chat,
+    text,
+    ...extra
   });
-  return c.length ? Math.max(...c) : null;
-}
 
-async function uber(op, body = {}) {
-  const res = await fetch(`${cfg.base}/_p/api/${op}`, {
-    method: 'POST',
+const edit = (chat, id, text) => {
+  if (!id) return Promise.resolve(null);
+
+  return tg('editMessageText', {
+    chat_id: chat,
+    message_id: id,
+    text
+  });
+};
+
+// Local checkout API
+async function call(path, body) {
+  const response = await fetch(`${BASE}${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
     headers: {
-      'content-type': 'application/json', accept: '*/*',
-      'x-csrf-token': csrf, 'x-uber-client-name': cfg.clientName,
-      'x-uber-client-version': cfg.clientVersion, 'x-uber-device-id': cfg.deviceId,
-      'x-requested-with': 'XMLHttpRequest', origin: cfg.base, referer: `${cfg.base}/`,
-      cookie: cfg.cookie, 'user-agent': cfg.ua,
+      'content-type': 'application/json',
+      'x-api-key': KEY
     },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(120000)
   });
-  const text = await res.text();
-  let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
-  if (!res.ok) { const e = new Error(`uber ${op} -> ${res.status}`); e.status = res.status; e.body = json; throw e; }
-  return unwrap(json);
+
+  const json = await response.json().catch(() => ({}));
+
+  return {
+    status: response.status,
+    json
+  };
 }
 
-const draftIdOf = (d) => d?.draftOrder?.uuid || d?.draftOrderUUID || d?.uuid || null;
-const ledger = { balance: cfg.startBalance, topups: [], orders: [] };
-const locks = new Map();
+const money = n =>
+  n == null ? '?' : `$${Number(n).toFixed(2)}`;
 
-const app = express();
-app.use(express.json({ limit: '1mb' }));
-const auth = (req, res, next) => (!cfg.apiKey || req.get('x-api-key') === cfg.apiKey ? next() : res.status(401).json({ error: 'bad x-api-key' }));
-
-app.get('/health', (_req, res) => res.json({ ok: true, configured: {
-  cookie: !!cfg.cookie, csrf: !!csrf, clientVersion: !!cfg.clientVersion,
-  cashProfile: !!cfg.cashProfile, backupProfile: !!cfg.backupProfile,
-  topupOp: !!cfg.topupOp, apiKey: !!cfg.apiKey,
-}}));
-
-app.get('/balance', auth, (_req, res) => res.json({ ...ledger, low: ledger.balance < cfg.lowTrigger }));
-
-app.post('/topup', auth, async (req, res) => {
-  if (!cfg.topupOp || !cfg.topupProfile) return res.status(400).json({ error: 'set UBER_TOPUP_OP + UBER_TOPUP_PROFILE_ID' });
-  const amount = Number(req.body.amount || cfg.topupAmount);
-  try {
-    const out = await uber(cfg.topupOp, { paymentProfileId: cfg.topupProfile, amount });
-    ledger.balance += amount;
-    ledger.topups.push({ amount, at: new Date().toISOString(), ok: true });
-    res.json({ ok: true, amount, balance: ledger.balance, out });
-  } catch (e) {
-    ledger.topups.push({ amount, at: new Date().toISOString(), ok: false, status: e.status, body: e.body });
-    res.status(502).json({ ok: false, error: e.message, body: e.body });
+function fmtOrder(j) {
+  if (j.ok) {
+    return [
+      '✅ Order placed',
+      `Total: ${money(j.total)}`,
+      `Draft: ${j.draftUUID}`
+    ].join('\n');
   }
-});
 
-app.post('/order', auth, async (req, res) => {
-  const { cartUUID, tip = 0, expectedTotal, paymentProfileId } = req.body || {};
-  if (!cartUUID) return res.status(400).json({ error: 'cartUUID required' });
-  const key = req.body.key || cartUUID;
-  const ex = locks.get(key);
-  if (ex?.state === 'done') return res.json({ ok: true, cached: true, ...ex.result });
-  if (ex?.state === 'submitting') return res.status(409).json({ error: 'already submitting for this key' });
-  locks.set(key, { state: 'submitting' });
+  const trail = (j.trail || [])
+    .map(t =>
+      `· ${t.op}${t.total != null ? ' ' + money(t.total) : ''}${t.err ? ' ' + t.err : ''}`
+    )
+    .join('\n');
 
-  const trail = []; let draftUUID = null;
-  try {
-    const d = await uber('createDraftOrderV1', { cartUUID });
-    draftUUID = draftIdOf(d);
-    if (!draftUUID) throw new Error('no draftOrder.uuid in createDraftOrderV1 response');
-    trail.push({ op: 'createDraftOrderV1', draftUUID });
+  return [
+    `❌ ${j.error || 'failed'}`,
+    j.draftUUID ? `Draft: ${j.draftUUID}` : '',
+    trail,
+    j.hint ? `⚠️ ${j.hint}` : ''
+  ].filter(Boolean).join('\n');
+}
 
-    let ui = null;
-    try { ui = await uber('getCheckoutUiV1', { draftOrderUUID: draftUUID }); trail.push({ op: 'getCheckoutUiV1', total: findTotal(ui) }); }
-    catch (e) { trail.push({ op: 'getCheckoutUiV1', err: e.message }); }
+const HELP = [
+  'Commands:',
+  '/order <cartUUID> [expectedTotal] [tip]',
+  '/balance',
+  '/topup [amount]',
+  '/health',
+  '/id'
+].join('\n');
 
-    const total = ui ? findTotal(ui) : null;
-    if (expectedTotal != null && total != null && Math.abs(total - Number(expectedTotal)) > 0.01)
-      throw Object.assign(new Error(`total moved: approved ${expectedTotal}, checkout ${total}`), { status: 409, body: { trail } });
+// Command handler
+async function handle(msg) {
+  const chat = msg.chat.id;
+  const text = (msg.text || '').trim();
 
-    const primary = paymentProfileId || cfg.cashProfile;
-    if (!primary) throw new Error('no payment profile: set UBER_CASH_PROFILE_ID');
-    const setPay = (pid) => uber('updateDraftOrder', { draftOrderUUID: draftUUID, paymentProfileId: pid, tip, credits: [] });
-    try { await setPay(primary); trail.push({ op: 'updateDraftOrder', profile: primary }); }
-    catch (e) {
-      if (!cfg.backupProfile) throw e;
-      await setPay(cfg.backupProfile); trail.push({ op: 'updateDraftOrder', profile: cfg.backupProfile, retry: true });
+  if (!text) return;
+
+  const [cmdRaw, ...args] = text.split(/\s+/);
+  const cmd = cmdRaw.toLowerCase().replace(/^\//, '').split('@')[0];
+
+  if (!ALLOWED.has(String(chat))) {
+    await send(
+      chat,
+      `chat id: ${chat}\nAdd it to TELEGRAM_CHAT_ID on Railway to enable commands.`
+    );
+    return;
+  }
+
+  if (cmd === 'start' || cmd === 'help') {
+    return send(chat, HELP);
+  }
+
+  if (cmd === 'id') {
+    return send(chat, `chat id: ${chat}`);
+  }
+
+  if (cmd === 'health') {
+    const { json } = await call('/health');
+
+    return send(
+      chat,
+      Object.entries(json.configured || {})
+        .map(([k, v]) => `${v ? '✅' : '❌'} ${k}`)
+        .join('\n') || JSON.stringify(json)
+    );
+  }
+
+  if (cmd === 'balance') {
+    const { json } = await call('/balance');
+
+    return send(
+      chat,
+      `Balance: ${money(json.balance)}${json.low ? ' ⚠️ low — /topup' : ''}\nOrders: ${(json.orders || []).length}`
+    );
+  }
+
+  if (cmd === 'topup') {
+    const amount = args[0] ? Number(args[0]) : undefined;
+
+    if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0)) {
+      return send(chat, 'Invalid topup amount.');
     }
 
-    const out = await uber('submitOrder', { draftOrderUUID: draftUUID });
-    trail.push({ op: 'submitOrder', ok: true });
+    const sent = await send(
+      chat,
+      `⏳ Topping up ${amount ? money(amount) : ''}…`
+    );
 
-    const spent = total != null ? total : Number(expectedTotal) || 0;
-    ledger.balance -= spent;
-    const result = { ok: true, draftUUID, total, out, trail };
-    ledger.orders.push({ key, draftUUID, total: spent, at: new Date().toISOString(), ok: true });
-    locks.set(key, { state: 'done', result });
-    res.json(result);
-  } catch (e) {
-    locks.delete(key);
-    ledger.orders.push({ key, draftUUID, at: new Date().toISOString(), ok: false, error: e.message });
-    res.status(e.status && e.status < 500 ? e.status : 502).json({ ok: false, error: e.message, draftUUID, body: e.body, trail,
-      hint: draftUUID ? 'draft may still be open — check the Uber app before retrying' : undefined });
+    const { json } = await call('/topup', { amount });
+
+    const out = json.ok
+      ? `✅ Topped up ${money(json.amount)}\nBalance: ${money(json.balance)}`
+      : `❌ ${json.error || 'Topup failed'}`;
+
+    return edit(chat, sent.result?.message_id, out);
   }
-});
 
-app.listen(cfg.port, () => console.log(`uber-checkout-bot on :${cfg.port}`));
+  if (cmd === 'order') {
+    const [cartUUID, expectedTotal, tip] = args;
+
+    if (!cartUUID) {
+      return send(chat, 'Usage: /order <cartUUID> [expectedTotal] [tip]');
+    }
+
+    if (
+      (expectedTotal !== undefined && (!Number.isFinite(Number(expectedTotal)) || Number(expectedTotal) <= 0)) ||
+      (tip !== undefined && (!Number.isFinite(Number(tip)) || Number(tip) < 0))
+    ) {
+      return send(chat, 'Invalid total or tip amount.');
+    }
+
+    const sent = await send(chat, '⏳ Submitting…');
+
+    const { json } = await call('/order', {
+      cartUUID,
+      expectedTotal: expectedTotal != null ? Number(expectedTotal) : undefined,
+      tip: tip != null ? Number(tip) : 0
+    });
+
+    return edit(chat, sent.result?.message_id, fmtOrder(json));
+  }
+
+  return send(chat, HELP);
+}
+
+// Wait for Express to become available
+async function waitForApi() {
+  for (let i = 0; i < 30; i++) {
+    try {
+      const response = await fetch(`${BASE}/health`, {
+        signal: AbortSignal.timeout(3000)
+      });
+
+      if (response.ok) {
+        console.log('Express API is ready.');
+        return;
+      }
+    } catch {}
+
+    await sleep(500);
+  }
+
+  throw new Error('Express API did not become ready.');
+}
+
+// Telegram polling
+async function main() {
+  if (!TOKEN) {
+    throw new Error('TELEGRAM_BOT_TOKEN is missing from Railway variables.');
+  }
+
+  console.log('Starting Uber checkout bot...');
+
+  await waitForApi();
+
+  const me = await tg('getMe');
+
+  console.log(`Telegram connected as @${me.result.username}`);
+
+  await tg('deleteWebhook', {
+    drop_pending_updates: false
+  });
+
+  console.log('Telegram webhook cleared. Starting polling...');
+
+  let offset = 0;
+
+  while (true) {
+    try {
+      const response = await tg('getUpdates', {
+        offset,
+        timeout: 30,
+        allowed_updates: ['message']
+      });
+
+      for (const update of response.result || []) {
+        offset = update.update_id + 1;
+
+        if (update.message) {
+          handle(update.message).catch(error => {
+            console.error('Command handler error:', error.message);
+          });
+        }
+      }
+    } catch (error) {
+      console.error('Telegram polling error:', error.message);
+
+      if (error.code === 409) {
+        console.error(
+          'Another Telegram bot instance is polling this token. Stop the duplicate deployment.'
+        );
+        process.exit(1);
+      }
+
+      await sleep(3000);
+    }
+  }
+}
+
+main().catch(error => {
+  console.error('FATAL BOT STARTUP ERROR:', error.message);
+  process.exit(1);
+});
